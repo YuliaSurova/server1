@@ -1,4 +1,5 @@
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
+import requests
 from sqlalchemy.exc import SQLAlchemyError
 
 from extensions import db
@@ -157,6 +158,72 @@ def subject_average(subject_id: int):
             "subject": subject.name,
             "average": avg_score,
             "count": len(records),
+        }
+    )
+
+
+@api_bp.post("/salary-range")
+def salary_range():
+    """
+    Пример интеграции с внешним API: получаем данные резюме, отправляем их в сторонний
+    сервис и возвращаем его ответ клиенту.
+    """
+    payload = request.get_json(silent=True) or {}
+    role = payload.get("role")
+    region = payload.get("region")
+    experience_years = payload.get("experience_years")
+    skills = payload.get("skills", [])
+
+    if not role or experience_years is None or not region:
+        return jsonify({"error": "role, experience_years and region are required"}), 400
+
+    if isinstance(skills, str):
+        skills_list = [skill.strip() for skill in skills.split(",") if skill.strip()]
+    elif isinstance(skills, list):
+        skills_list = [str(skill).strip() for skill in skills if str(skill).strip()]
+    else:
+        return jsonify({"error": "skills must be a list or comma-separated string"}), 400
+
+    api_url = current_app.config.get("SALARY_API_URL")
+    if not api_url:
+        return jsonify({"error": "external salary API is not configured"}), 503
+
+    resume_payload = {
+        "role": role,
+        "region": region,
+        "experience_years": experience_years,
+        "skills": skills_list,
+    }
+    headers = {}
+    token = current_app.config.get("SALARY_API_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"  # пример добавления токена
+
+    try:
+        response = requests.post(api_url, json=resume_payload, headers=headers, timeout=5)
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        current_app.logger.warning("salary API returned error: %s", exc)
+        return jsonify({"error": "salary API error", "details": str(exc)}), 502
+    except requests.RequestException as exc:
+        current_app.logger.exception("salary API unreachable: %s", exc)
+        return jsonify({"error": "salary API unreachable"}), 502
+
+    try:
+        result = response.json()
+    except ValueError:
+        current_app.logger.error("salary API returned non-JSON payload")
+        return jsonify({"error": "salary API returned invalid data"}), 502
+
+    return jsonify(
+        {
+            "resume": resume_payload,
+            "salary_range": {
+                "min": result.get("min_salary"),
+                "max": result.get("max_salary"),
+            },
+            "recommendations": result.get("recommendations", []),
+            "raw_response": result,
         }
     )
 
